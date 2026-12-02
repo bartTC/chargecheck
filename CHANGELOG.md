@@ -4,6 +4,8 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
 ### Added
 
 - Above 80 % and with a full battery the verdict says why little power arrives: macOS slows charging near full, and a full battery only draws what the Mac uses. The watch table shows these as "tapering" and "full".
@@ -27,5 +29,6 @@ First release.
 - `--watch` keeps sampling and lists every change until Ctrl-C, `--interval` sets the seconds between samples.
 - Exit status 0 ok, 1 problem found, 2 on battery, for scripts.
 
-[Unreleased]: https://github.com/bartTC/chargecheck/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/bartTC/chargecheck/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/bartTC/chargecheck/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/bartTC/chargecheck/releases/tag/v0.1.0

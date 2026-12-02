@@ -1,6 +1,6 @@
 [project]
 name = "chargecheck"
-version = "0.1.0"
+version = "0.2.0"
 description = "Show what a USB-C charger negotiated with a Mac and what power actually arrives"
 readme = "README.md"
 license = "MIT"
