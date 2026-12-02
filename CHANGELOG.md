@@ -4,6 +4,15 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Added
+
+- Above 80 % and with a full battery the verdict says why little power arrives: macOS slows charging near full, and a full battery only draws what the Mac uses. The watch table shows these as "tapering" and "full".
+
+### Changed
+
+- The power bar shows where the negotiated watts go, the Mac itself, charging the battery, power drawn from the battery when the charger falls short, and what's unused, with a legend in watts. Before, it only compared arriving with negotiated power and looked alarmingly empty near full.
+- The verdict is a short headline with the reason dimmed below it, and the panel has a fixed width, so a long explanation wraps instead of stretching the box.
+
 ## [0.1.0] - 2026-12-02
 
 First release.

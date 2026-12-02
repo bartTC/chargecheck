@@ -21,8 +21,8 @@ from datetime import datetime
 from rich import box
 from rich.console import Console, Group
 from rich.live import Live
+from rich.padding import Padding
 from rich.panel import Panel
-from rich.progress_bar import ProgressBar
 from rich.table import Table
 from rich.text import Text
 
@@ -33,6 +33,15 @@ ICONS = {OK: "✅", PROBLEM: "❌", ON_BATTERY: "🔋"}
 # Below this share of the negotiated voltage, resistance in the contact or
 # cable is eating the power. A healthy 5 m cable still delivers about 94 %.
 SAG_LIMIT = 0.85
+
+# From about this charge level macOS lowers the charging current to spare the
+# battery, so the Mac draws well below what the charger offers.
+TAPER_FROM = 80
+
+# The single-check panel has a fixed width so a long verdict wraps instead of
+# stretching the box. The bar fills the value column next to the labels.
+PANEL_WIDTH = 70
+BAR_WIDTH = 46
 
 
 def ioreg(*args: str) -> list[dict]:
@@ -236,15 +245,17 @@ class Verdict:
 
     ``code`` is one of ``OK``, ``PROBLEM`` or ``ON_BATTERY`` and doubles as the
     process exit status. ``short`` is the one-word status for the watch
-    table, ``message`` the sentence for the single-check panel.
+    table. The single-check panel shows ``headline`` and, dimmed below it,
+    ``detail`` with the reason or what to do, if there is one.
     """
 
     code: int
     short: str
-    message: str
+    headline: str
+    detail: str = ""
 
 
-def judge(s: Sample) -> Verdict:
+def judge(s: Sample) -> Verdict:  # noqa: PLR0911 one return per verdict keeps the priority order readable
     """Decide whether a reading shows a charging problem.
 
     The checks run from the most basic to the most specific, and the first
@@ -262,29 +273,35 @@ def judge(s: Sample) -> Verdict:
       battery is exempt because macOS lets it drift down before topping up.
     - A battery that isn't charging with a reason code from macOS is shown as
       paused but still counts as OK.
+    - A full battery, or one above ``TAPER_FROM`` where macOS slows charging,
+      is OK too, with a message saying why so little power arrives.
 
     This is a pure function of the sample, which keeps it testable without a
     Mac.
     """
     if not s.connected:
-        return Verdict(ON_BATTERY, "battery", "On battery, no charger connected")
+        return Verdict(ON_BATTERY, "battery", "On battery", "No charger connected")
     if not s.vin_mv:
         return Verdict(
             PROBLEM,
             "no power",
-            "Charger connected but no power arriving. Right after plugging in "
+            "No power arriving",
+            "A charger is connected but nothing arrives. Right after plugging in "
             "that's normal; check again in 30 s.",
         )
     if s.voltage_share is not None and s.voltage_share < SAG_LIMIT:
         return Verdict(
             PROBLEM,
             "sagging",
-            f"Only {s.vin_mv / 1000:.1f} V of the {s.adapter_mv / 1000:.0f} V negotiated "
-            "arrive: bad contact, port or cable",
+            f"Only {s.vin_mv / 1000:.1f} V of the {s.adapter_mv / 1000:.0f} V negotiated arrive",
+            "Bad contact, port or cable",
         )
     if s.battery_ma < -100 and not s.full:
         return Verdict(
-            PROBLEM, "draining", "Battery draining while plugged in: the charger can't cover the load"
+            PROBLEM,
+            "draining",
+            "Battery draining while plugged in",
+            "The charger can't cover the load",
         )
     # A paused battery still reads a few mA either way, hence 50 rather than 0.
     if s.battery_ma <= 50 and not s.full and s.not_charging_reason:
@@ -293,8 +310,20 @@ def judge(s: Sample) -> Verdict:
         return Verdict(
             OK,
             "paused",
-            f"Not charging at {s.percent} % (reason code {s.not_charging_reason}), "
-            "e.g. optimised charging or the charge limit",
+            f"Not charging at {s.percent} %",
+            f"macOS reason code {s.not_charging_reason}, e.g. optimised charging "
+            "or the charge limit",
+        )
+    # Both cases leave the power bar mostly empty, which looks like a fault
+    # unless the verdict says why.
+    if s.full:
+        return Verdict(OK, "full", "All good", "Battery full, the Mac only draws what it uses")
+    if s.percent >= TAPER_FROM:
+        return Verdict(
+            OK,
+            "tapering",
+            "All good",
+            f"Above {TAPER_FROM} % the Mac charges slower to spare the battery",
         )
     return Verdict(OK, "ok", "All good")
 
@@ -316,6 +345,56 @@ def voltage_style(s: Sample) -> str:
     if share is None:
         return ""
     return "green" if share >= SAG_LIMIT else "bold red"
+
+
+def power_split(s: Sample) -> list[tuple[str, float, str]]:
+    """Split the charger's capacity into where the power goes, in watts.
+
+    Returns ``(label, watts, style)`` segments that add up to the scale of
+    the bar: the Mac's own load covered by the charger, power from the
+    battery when the charger falls short, power charging the battery, and
+    what's left unused. Segments that are zero are dropped.
+
+    The scale is the negotiated wattage, or more if the Mac is using more
+    than that (it then draws the difference from the battery). The system
+    load macOS reports already includes the charger's conversion losses, so
+    load plus battery power matches the arriving power closely.
+    """
+    load = max(s.load_mw / 1000, 0)
+    charge = max(s.battery_w, 0)
+    drain = max(-s.battery_w, 0) if s.connected else load
+    scale = max(s.watts or 0, load + charge, 1)
+    segments = [
+        ("Mac", load - drain, "blue"),
+        ("from battery", drain, "red"),
+        ("Battery", charge, "green"),
+    ]
+    used = sum(w for _, w, _ in segments)
+    segments.append(("unused", scale - used, "bright_black"))
+    return [(label, w, style) for label, w, style in segments if w >= 0.05]
+
+
+def power_bar(s: Sample) -> Group:
+    """Draw ``power_split`` as a stacked bar with a legend underneath.
+
+    Segment edges are rounded from the running total rather than per
+    segment, so the bar is always exactly ``BAR_WIDTH`` cells wide. Unused
+    capacity is drawn with a lighter shade so the used part stands out.
+    """
+    segments = power_split(s)
+    scale = sum(w for _, w, _ in segments)
+    bar, legend = Text(), Text()
+    total, edge = 0.0, 0
+    for label, watts, style in segments:
+        total += watts
+        next_edge = round(total / scale * BAR_WIDTH)
+        bar.append(("░" if label == "unused" else "█") * (next_edge - edge), style=style)
+        edge = next_edge
+        if legend:
+            legend.append("  ")
+        legend.append("■ ", style=style)
+        legend.append(f"{label} {watts:.0f} W", style="dim" if label == "unused" else "")
+    return Group(bar, legend)
 
 
 def health_text(h: Health) -> Text:
@@ -340,11 +419,11 @@ def health_text(h: Health) -> Text:
 def report(s: Sample, v: Verdict, h: Health) -> Panel:
     """Build the single-check panel: negotiated versus arriving power, battery and verdict.
 
-    The negotiated and arriving rows, and the power bar between them, only
-    appear when a charger is connected. The bar shows arriving power against
-    the negotiated watts and is rarely full, since the Mac only draws what it
-    needs; its colour follows the verdict rather than the fill level. The
-    panel border takes the verdict's colour so the outcome reads at a glance.
+    The negotiated and arriving rows and the power bar only appear when a
+    charger is connected. The bar shows where the charger's capacity goes
+    (see ``power_split``) and is rarely full, since the Mac only draws what it
+    needs. The panel border takes the verdict's colour so the outcome reads
+    at a glance, and its fixed width makes a long verdict wrap.
     """
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="dim", justify="right")
@@ -367,18 +446,6 @@ def report(s: Sample, v: Verdict, h: Health) -> Panel:
         if s.voltage_share is not None:
             arriving.append(f"  ({s.voltage_share:.0%} of the voltage)", style="dim")
         grid.add_row("Arriving", arriving)
-        bar_style = "green" if v.code == OK else "red"
-        grid.add_row(
-            "",
-            ProgressBar(
-                # An adapter that reports no wattage would leave the bar with a zero total.
-                total=s.watts or 1,
-                completed=s.pin_mw / 1000,
-                width=40,
-                complete_style=bar_style,
-                finished_style=bar_style,
-            ),
-        )
     grid.add_row("System load", f"{s.load_mw / 1000:.1f} W")
     state = "full" if s.full else "charging" if s.charging else "not charging"
     battery = signed_text(s.battery_ma / 1000, "A", 2, s.connected)
@@ -387,15 +454,21 @@ def report(s: Sample, v: Verdict, h: Health) -> Panel:
     battery.append(f"  {state}", style="dim")
     grid.add_row("Battery", battery)
     grid.add_row("Health", health_text(h))
+    if s.connected:
+        grid.add_row("", "")
+        grid.add_row("Power", power_bar(s))
 
-    verdict = Text(f"{ICONS[v.code]} {v.message}", style=STYLES[v.code])
+    verdict = [Text(f"{ICONS[v.code]} {v.headline}", style=STYLES[v.code])]
+    if v.detail:
+        # Indented past the icon so a wrapped detail lines up under the headline.
+        verdict.append(Padding(Text(v.detail, style="dim"), (0, 0, 0, 3)))
     return Panel(
-        Group(grid, Text(), verdict),
+        Group(grid, Text(), *verdict),
         title="⚡ Charger",
         title_align="left",
         border_style=STYLES[v.code].removeprefix("bold "),
         box=box.ROUNDED,
-        expand=False,
+        width=PANEL_WIDTH,
         padding=(1, 2),
     )
 
