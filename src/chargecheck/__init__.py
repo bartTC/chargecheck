@@ -36,23 +36,46 @@ SAG_LIMIT = 0.85
 
 
 def ioreg(*args: str) -> list[dict]:
+    """Query the I/O Registry and return the matching entries as plain dicts.
+
+    ``ioreg -a`` prints a plist archive, which ``plistlib`` reads straight into
+    Python types, so there is no text output to scrape. A query that matches
+    nothing prints nothing and comes back as an empty list. A failing
+    ``ioreg`` raises ``CalledProcessError`` instead of yielding partial data.
+    Each call spawns a process, so watch mode pays this cost every sample.
+    """
     out = subprocess.run(["ioreg", "-a", *args], capture_output=True, check=True).stdout
     return plistlib.loads(out) if out.strip() else []
 
 
 def signed(value: int | None) -> int | None:
-    # ioreg hands negative values (a draining battery) over as unsigned 64-bit.
+    """Undo ioreg's unsigned encoding of negative numbers.
+
+    ioreg hands negative values, such as the current of a draining battery,
+    over as unsigned 64-bit integers, so -1500 mA arrives as 2**64 - 1500.
+    Values in the upper half of that range are mapped back to their negative
+    counterpart; everything else, including ``None``, passes through.
+    """
     if value is not None and value >= 2**63:
         return value - 2**64
     return value
 
 
 def active_ports() -> tuple[str, ...]:
-    """Ports with something plugged in, labelled with their side where known.
+    """List the ports with something plugged in, labelled with their side where known.
+
+    Labels are the registry's port names made readable, e.g. "USB-C 3" for
+    ``Port-USB-C@3``. A port counts as active when the USB-PD controller
+    reports a connection, which covers any device, not just chargers, so a
+    plugged-in display or drive shows up too.
 
     On the 14"/16" MacBook Pro (MagSafe plus three USB-C) USB-C 1 and 2 sit on
     the left next to MagSafe, USB-C 3 on the right next to HDMI. macOS doesn't
-    say so itself; this is read off the port layout.
+    say so itself; this is read off the port layout. The layout is recognised
+    by the presence of both a MagSafe port and a third USB-C port; on other
+    models the labels carry no side rather than a guessed one.
+
+    The result is a tuple so it can live in the frozen, comparable ``Sample``.
     """
     ports = ioreg("-r", "-d1", "-c", "AppleHPMInterface")
     names = [p.get("PortDescription", "") for p in ports]
@@ -71,7 +94,20 @@ def active_ports() -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class Sample:
-    """One reading. Frozen so watch mode can skip repeats by comparing samples."""
+    """One reading of the charger, power input and battery at a single moment.
+
+    It holds the raw integers the battery controller reports (milliwatts,
+    millivolts, milliamps) and leaves formatting to the renderers and
+    judgement to ``judge``. The adapter fields describe what was negotiated
+    over USB-PD; the ``vin``/``iin``/``pin`` fields describe what is measured
+    at the Mac's input. Comparing the two is the point of the tool.
+
+    Battery current is signed: positive charges the battery, negative drains
+    it. The adapter fields are ``None`` when no charger is connected.
+
+    Frozen so watch mode can skip repeats by comparing samples: the controller
+    refreshes only every 20-30 s, so most consecutive reads are equal.
+    """
 
     connected: bool
     watts: int | None
@@ -91,6 +127,15 @@ class Sample:
 
     @classmethod
     def read(cls) -> Sample:
+        """Take a fresh reading from the I/O Registry.
+
+        Reads the ``AppleSmartBattery`` entry plus the port list, which costs
+        two ``ioreg`` calls but stays fast enough to repeat every few seconds.
+        Missing telemetry keys default to zero rather than failing, so an
+        incomplete entry still yields a reading for ``judge``. On a Mac without
+        a battery there is no ``AppleSmartBattery`` entry and this raises
+        ``IndexError``.
+        """
         battery = ioreg("-r", "-n", "AppleSmartBattery")[0]
         adapter = battery.get("AdapterDetails", {})
         telemetry = battery.get("PowerTelemetryData", {})
@@ -107,6 +152,7 @@ class Sample:
             load_mw=signed(telemetry.get("SystemLoad", 0)),
             battery_ma=signed(battery.get("InstantAmperage", 0)),
             battery_mv=battery.get("Voltage", 0),
+            # On Apple Silicon this is already a percentage; mAh is in AppleRawCurrentCapacity.
             percent=battery.get("CurrentCapacity", 0),
             charging=bool(battery.get("IsCharging")),
             full=bool(battery.get("FullyCharged")),
@@ -116,18 +162,32 @@ class Sample:
 
     @property
     def voltage_share(self) -> float | None:
+        """Share of the negotiated voltage that actually arrives at the Mac.
+
+        This is the main health signal: a bad contact or cable loses voltage
+        under load while the negotiated value stays put. It is ``None`` when
+        nothing is connected or no voltage was negotiated, so callers can tell
+        "unknown" apart from "zero arriving".
+        """
         if not self.adapter_mv or not self.connected:
             return None
         return self.vin_mv / self.adapter_mv
 
     @property
     def battery_w(self) -> float:
+        """Power flowing into (positive) or out of (negative) the battery, in watts."""
         return self.battery_ma * self.battery_mv / 1_000_000
 
 
 @dataclass(frozen=True)
 class Health:
-    """Battery wear. Kept out of Sample since it doesn't change while watching."""
+    """Battery wear: remaining capacity, cycle count and Apple's own verdict.
+
+    Kept out of Sample since it doesn't change while watching, and because
+    reading it needs ``system_profiler``, which takes noticeably longer than
+    ``ioreg``. It is read once for the single-check report and not at all in
+    watch mode.
+    """
 
     max_capacity: int | None
     cycles: int
@@ -136,6 +196,14 @@ class Health:
 
     @classmethod
     def read(cls) -> Health:
+        """Collect battery wear from ioreg and system_profiler.
+
+        The capacity percentage prefers system_profiler's figure so it matches
+        what System Settings shows. If that is missing or not a number, it
+        falls back to the nominal over design capacity from ioreg, and to
+        ``None`` when neither is available. A missing condition reads as
+        "unknown". Fails with ``CalledProcessError`` if either tool does.
+        """
         battery = ioreg("-r", "-n", "AppleSmartBattery")[0]
         data = battery.get("BatteryData", {})
         # system_profiler carries Apple's own verdict ("Good", "Service
@@ -164,12 +232,40 @@ class Health:
 
 @dataclass(frozen=True)
 class Verdict:
+    """The outcome of judging a sample, in the forms each output needs.
+
+    ``code`` is one of ``OK``, ``PROBLEM`` or ``ON_BATTERY`` and doubles as the
+    process exit status. ``short`` is the one-word status for the watch
+    table, ``message`` the sentence for the single-check panel.
+    """
+
     code: int
     short: str
     message: str
 
 
 def judge(s: Sample) -> Verdict:
+    """Decide whether a reading shows a charging problem.
+
+    The checks run from the most basic to the most specific, and the first
+    match wins, so each verdict names the root cause rather than a symptom:
+    a sagging voltage usually also drains the battery, but "sagging" is what
+    points at the cable or port.
+
+    - No charger connected is reported as on battery, not as a problem.
+    - A charger with no input voltage is a problem, though it is normal for
+      the first seconds after plugging in, before the controller refreshes.
+    - Less than ``SAG_LIMIT`` of the negotiated voltage arriving means
+      resistance in a contact or the cable.
+    - The battery losing more than 100 mA while plugged in means the charger
+      can't cover the load. The margin absorbs measurement noise, and a full
+      battery is exempt because macOS lets it drift down before topping up.
+    - A battery that isn't charging with a reason code from macOS is shown as
+      paused but still counts as OK.
+
+    This is a pure function of the sample, which keeps it testable without a
+    Mac.
+    """
     if not s.connected:
         return Verdict(ON_BATTERY, "battery", "On battery, no charger connected")
     if not s.vin_mv:
@@ -190,6 +286,7 @@ def judge(s: Sample) -> Verdict:
         return Verdict(
             PROBLEM, "draining", "Battery draining while plugged in: the charger can't cover the load"
         )
+    # A paused battery still reads a few mA either way, hence 50 rather than 0.
     if s.battery_ma <= 50 and not s.full and s.not_charging_reason:
         # Optimised charging and the charge limit land here too, so this is
         # informational only.
@@ -203,11 +300,18 @@ def judge(s: Sample) -> Verdict:
 
 
 def signed_text(value: float, unit: str, decimals: int, plugged_in: bool) -> Text:
+    """Format a signed value with an explicit sign, coloured by direction.
+
+    Positive values are green. Negative ones turn red only while plugged in,
+    because a draining battery is expected on battery power and only alarming
+    when a charger should be covering the load.
+    """
     style = "green" if value > 0 else "red" if value < 0 and plugged_in else ""
     return Text(f"{value:+.{decimals}f} {unit}", style=style)
 
 
 def voltage_style(s: Sample) -> str:
+    """Pick the colour for the arriving voltage: green when healthy, red when it sags."""
     share = s.voltage_share
     if share is None:
         return ""
@@ -215,6 +319,12 @@ def voltage_style(s: Sample) -> str:
 
 
 def health_text(h: Health) -> Text:
+    """Render battery wear as one line: capacity, cycles and Apple's condition.
+
+    Capacity is left out when it couldn't be determined, and the design cycle
+    count only appears when the battery reports one. Anything other than a
+    "Good" or "Normal" condition is highlighted.
+    """
     text = Text()
     if h.max_capacity is not None:
         # Apple recommends service once capacity drops below 80 %.
@@ -228,6 +338,14 @@ def health_text(h: Health) -> Text:
 
 
 def report(s: Sample, v: Verdict, h: Health) -> Panel:
+    """Build the single-check panel: negotiated versus arriving power, battery and verdict.
+
+    The negotiated and arriving rows, and the power bar between them, only
+    appear when a charger is connected. The bar shows arriving power against
+    the negotiated watts and is rarely full, since the Mac only draws what it
+    needs; its colour follows the verdict rather than the fill level. The
+    panel border takes the verdict's colour so the outcome reads at a glance.
+    """
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="dim", justify="right")
     grid.add_column()
@@ -253,6 +371,7 @@ def report(s: Sample, v: Verdict, h: Health) -> Panel:
         grid.add_row(
             "",
             ProgressBar(
+                # An adapter that reports no wattage would leave the bar with a zero total.
                 total=s.watts or 1,
                 completed=s.pin_mw / 1000,
                 width=40,
@@ -282,10 +401,25 @@ def report(s: Sample, v: Verdict, h: Health) -> Panel:
 
 
 def watch(console: Console, interval: int) -> int:
+    """Sample every ``interval`` seconds and list each change until Ctrl-C.
+
+    Only samples that differ from the previous one become a row, because the
+    battery controller refreshes every 20-30 s and most reads repeat. The
+    caption still shows the time of the latest check, so the display doesn't
+    look frozen while nothing changes. The history keeps as many rows as fit
+    the terminal height at startup, at least five, and drops the oldest.
+
+    Battery health is not shown here since it doesn't change while watching.
+    Ctrl-C ends the loop cleanly and the exit status is always ``OK``: a
+    watch session reports changes over time, not one verdict.
+    """
+    # Leave room for title, header and a possibly wrapped caption so Live never
+    # has to crop; the height is read once, so resizing later doesn't adjust it.
     rows: deque[tuple[datetime, Sample, Verdict]] = deque(maxlen=max(console.height - 10, 5))
     last_check = datetime.now()
 
     def render() -> Table:
+        """Rebuild the table from the current rows and the latest check time."""
         table = Table(
             box=box.SIMPLE_HEAD,
             title="⚡ Charger",
@@ -314,21 +448,35 @@ def watch(console: Console, interval: int) -> int:
             )
         return table
 
+    # Redraw only after each sample: nothing changes in between, and Live's
+    # default 4 Hz auto refresh would just burn CPU.
     with Live(render(), console=console, auto_refresh=False) as live:
         try:
             while True:
                 sample = Sample.read()
+                # render() reads this through its closure, so the caption moves on
+                # even when the sample is a repeat and no row is added.
                 last_check = datetime.now()
+                # The row time is when we noticed the change, which can trail
+                # macOS's own refresh by up to one interval.
                 if not rows or rows[-1][1] != sample:
                     rows.append((last_check, sample, judge(sample)))
                 live.update(render(), refresh=True)
                 time.sleep(interval)
         except KeyboardInterrupt:
+            # Ctrl-C is the normal way out; Live leaves the last table on screen.
             pass
     return OK
 
 
 def main() -> int:
+    """Run the command line interface and return the process exit status.
+
+    Without options it takes one sample, prints the report panel and returns
+    the verdict's code, so scripts can act on the exit status. With
+    ``--watch`` it hands over to ``watch``. The caller (``__main__`` or the
+    console script entry point) passes the result to ``sys.exit``.
+    """
     parser = argparse.ArgumentParser(
         description="Show what the charger negotiated over USB-C and what really arrives.",
         epilog="Exit status: 0 ok, 1 problem found, 2 on battery.",
