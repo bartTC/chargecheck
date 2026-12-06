@@ -4,6 +4,12 @@ All notable changes to this project. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-06
+
+### Fixed
+
+- No longer crashes when a charger is connected but doesn't report its voltage or current, as some chargers, docks and displays do. The "Negotiated" row shows what was reported, or "unknown".
+
 ## [0.2.0] - 2026-12-02
 
 ### Added
