@@ -416,6 +416,23 @@ def health_text(h: Health) -> Text:
     return text
 
 
+def negotiated_text(s: Sample) -> Text:
+    """Render what the charger negotiated: watts, then volts × amps.
+
+    Some chargers (and docks or displays passing power through) leave out
+    the voltage, the current or even the wattage in ``AdapterDetails``, so
+    each part is shown only when it was reported, and "unknown" when none was.
+    """
+    text = Text()
+    if s.watts is not None:
+        text.append(f"{s.watts} W", style="bold")
+    if s.adapter_mv is not None and s.adapter_ma is not None:
+        text.append(f"  {s.adapter_mv / 1000:.1f} V × {s.adapter_ma / 1000:.2f} A")
+    elif s.adapter_mv is not None:
+        text.append(f"  {s.adapter_mv / 1000:.1f} V")
+    return text if text.plain else Text("unknown", style="dim")
+
+
 def report(s: Sample, v: Verdict, h: Health) -> Panel:
     """Build the single-check panel: negotiated versus arriving power, battery and verdict.
 
@@ -432,10 +449,7 @@ def report(s: Sample, v: Verdict, h: Health) -> Panel:
     if s.connected:
         grid.add_row(
             "Negotiated",
-            Text.assemble(
-                (f"{s.watts} W", "bold"),
-                f"  {s.adapter_mv / 1000:.1f} V × {s.adapter_ma / 1000:.2f} A",
-            ),
+            negotiated_text(s),
         )
         arriving = Text.assemble(
             (f"{s.pin_mw / 1000:.1f} W", "bold"),
@@ -510,7 +524,7 @@ def watch(console: Console, interval: int) -> int:
             table.add_row(
                 f"{at:%H:%M:%S}",
                 ", ".join(s.ports) or "-",
-                f"{s.watts} W" if s.connected else "-",
+                f"{s.watts} W" if s.watts is not None else "-",
                 Text(f"{s.vin_mv / 1000:.2f} V", style=voltage_style(s)),
                 f"{s.iin_ma / 1000:.2f} A",
                 f"{s.pin_mw / 1000:.1f} W",

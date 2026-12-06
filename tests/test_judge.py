@@ -3,15 +3,19 @@
 from dataclasses import replace
 
 import pytest
+from rich.console import Console
 
 from chargecheck import (
     OK,
     ON_BATTERY,
     PROBLEM,
     TAPER_FROM,
+    Health,
     Sample,
     judge,
+    negotiated_text,
     power_split,
+    report,
     signed,
 )
 
@@ -123,3 +127,25 @@ def test_battery_watts():
 )
 def test_signed(raw, value):
     assert signed(raw) == value
+
+
+@pytest.mark.parametrize(
+    ("changes", "plain"),
+    [
+        ({}, "100 W  20.0 V × 5.00 A"),
+        ({"adapter_ma": None}, "100 W  20.0 V"),
+        ({"adapter_mv": None, "adapter_ma": None}, "100 W"),
+        ({"watts": None, "adapter_mv": None, "adapter_ma": None}, "unknown"),
+    ],
+)
+def test_negotiated_text_with_missing_adapter_details(changes, plain):
+    assert negotiated_text(replace(GOOD, **changes)).plain == plain
+
+
+def test_report_renders_without_adapter_details():
+    # Some chargers connect without reporting voltage or current.
+    sample = replace(GOOD, adapter_mv=None, adapter_ma=None)
+    health = Health(max_capacity=90, cycles=100, design_cycles=1000, condition="Good")
+    console = Console(file=None, record=True, width=80)
+    console.print(report(sample, judge(sample), health))
+    assert "100 W" in console.export_text()
